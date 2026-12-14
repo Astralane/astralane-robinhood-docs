@@ -1,0 +1,40 @@
+syntax = "proto3";
+package evm.router.submission.v1;
+
+// The API key travels in request metadata: `x-api-key`, or `authorization: Bearer <key>`.
+service SubmissionService {
+  rpc SendRawTransaction(SendRawTransactionRequest) returns (SendRawTransactionResponse);
+  // 1 to 10 transactions, sent in order. Not atomic.
+  rpc SendBatch(SendBatchRequest) returns (SendBatchResponse);
+}
+
+message SendRawTransactionRequest {
+  // 0x-prefixed hex.
+  string transaction = 1;
+}
+
+message SendRawTransactionResponse {
+  string transaction_hash = 1;
+}
+
+message SendBatchRequest {
+  repeated string transactions = 1;
+}
+
+message SendBatchResponse {
+  // One per transaction, in request order.
+  repeated SendBatchResult results = 1;
+}
+
+message SendBatchResult {
+  oneof outcome {
+    string transaction_hash = 1;
+    SendError error = 2;
+  }
+}
+
+message SendError {
+  // The JSON-RPC error code for the same failure.
+  int32 code = 1;
+  string message = 2;
+}
