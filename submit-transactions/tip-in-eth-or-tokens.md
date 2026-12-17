@@ -7,9 +7,14 @@ You can pay a direct tip in native ETH or in any of three 6-decimal stablecoins 
 1. **Satisfies your API key's tip minimum** if your key policy has a minimum ETH or USD tip configured.
 2. **Unlocks reserved priority lanes:** Our gateway reserves its two fastest pre-ranked sequencer sockets exclusively for high-tier keys and tip transactions.
 
-{% hint style="info" %}
-Tip recipient wallet addresses and per-key tip minimums are provisioned through Discord only. Open a ticket in [our Discord](https://discord.gg/2UfWGtUDtN) to get the allowlisted tip recipient address(es) for your setup.
-{% endhint %}
+## Tip Recipient Wallets
+
+You can send tips from any wallet to any of Astralane's official tip wallets on Robinhood Chain:
+
+* `0x3F769d6C354F8f8252a07EbEB3f72E78001fe983`
+* `0x58dA62379ee62596261A4886142f06bA01058f58`
+* `0x4Bee9B75b0CdDD968af65c6Bd221AeEF9459615a`
+* `0xC5847eb3A7770E4B72d56562fEf6fC74dE6eBA62`
 
 ## How the Gateway Detects a Tip
 

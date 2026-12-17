@@ -73,21 +73,14 @@ Service: `evm.router.submission.v1.SubmissionService`
 * `SendRawTransaction`: gRPC equivalent of `eth_sendRawTransaction`.
 * `SendBatch`: gRPC equivalent of `eth_sendBatch`.
 
-## Chain and Transaction Constraints
+## Tip Recipient Wallets
 
-The gateway validates every transaction before forwarding it to the sequencer. Anything that fails these checks is rejected immediately:
+Send native ETH or supported stablecoin tips to any of Astralane's official tip wallets on Robinhood Chain:
 
-| Parameter | Requirement |
-| :--- | :--- |
-| **Chain ID** | `4663` (`0x1237`, Robinhood Chain Mainnet). Must be present in the signed envelope. |
-| **Transaction Envelopes** | Replay-protected Legacy (`0xc0..0xff`), EIP-2930 (`0x01`), or EIP-1559 (`0x02`). |
-| **Encoding** | `0x`-prefixed hex string. |
-| **Max Decoded Size** | `16,384` bytes (`32,768` hex characters after `0x`). |
-| **Minimum Gas Limit** | `21,000` gas. |
-| **Minimum Gas Fee Cap** | `30,000,000` wei (`0.03` gwei) `maxFeePerGas` / `gasPrice`. |
-| **Priority Fee Bound** | `maxPriorityFeePerGas` must not exceed `maxFeePerGas`. |
-| **Nonce Bound** | Must be less than `u64::MAX` (`18446744073709551615`). |
-| **Signature** | Valid secp256k1 recoverable signature with low-S (`0 < r < secp256k1_n`, `0 < s <= secp256k1_n / 2`). |
+* `0x3F769d6C354F8f8252a07EbEB3f72E78001fe983`
+* `0x58dA62379ee62596261A4886142f06bA01058f58`
+* `0x4Bee9B75b0CdDD968af65c6Bd221AeEF9459615a`
+* `0xC5847eb3A7770E4B72d56562fEf6fC74dE6eBA62`
 
 ## Supported Tip Tokens
 
@@ -99,4 +92,4 @@ If your API key policy uses direct tipping or you want to route through reserved
 | **USDT** | `0xE246BC49b0598d7Cd9f0eAD48B885034f1254380` | `6` |
 | **USDG** | `0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168` | `6` |
 
-Tip recipient wallet addresses are assigned when your API key is provisioned in [Discord](https://discord.gg/2UfWGtUDtN). See [Tip in ETH or Tokens](submit-transactions/tip-in-eth-or-tokens.md) for encoding rules.
+See [Tip in ETH or Tokens](submit-transactions/tip-in-eth-or-tokens.md) for encoding rules.

@@ -237,9 +237,8 @@ Use `eth_sendBatch` when you are firing a sequence of ascending-nonce transactio
 
 ### How `eth_sendBatch` Works
 
-1. **Up-front check before sending anything:** Every transaction in the array is decoded and checked against the chain ID (`4663`), size cap (`16,384` bytes), gas limit (`>= 21,000`), gas fee cap (`>= 0.03` gwei), signature bounds, and your API key's tip minimum before the first transaction is sent. If even one transaction fails those checks, **nothing in the batch is sent** and the response returns error `-32602` listing every failing index in `error.data`.
-2. **Ordered 5 ms pacing:** Once the up-front checks pass, the gateway sends the transactions in order with a **5 ms gap** between consecutive sends so they reach the sequencer in the exact order you listed them. A full 10-transaction batch returns in about 45 ms.
-3. **Rate limit and halt-on-failure:** Each transaction consumes 1 unit of your API key's rate limit at send time. If a transaction fails during sending (for example, if your rate limit runs out mid-batch or signature recovery fails), the gateway stops immediately and does not send the remaining transactions in the batch. Earlier transactions that were already sent stay sent: **batches are ordered, not atomic**.
+1. **Ordered 5 ms pacing:** The gateway sends the transactions in order with a **5 ms gap** between consecutive sends so they reach the sequencer in the exact order you listed them. A full 10-transaction batch returns in about 45 ms.
+2. **Rate limit and halt-on-failure:** Each transaction consumes 1 unit of your API key's rate limit at send time. If a transaction fails during sending (for example, if your rate limit runs out mid-batch or signature recovery fails), the gateway stops immediately and does not send the remaining transactions in the batch. Earlier transactions that were already sent stay sent: **batches are ordered, not atomic, and carry no revert guarantees**.
 
 ### Parameters
 
@@ -411,34 +410,20 @@ pub async fn send_batch(
 
 ## Error Reference
 
-Every submission method uses the exact same error codes and messages:
-
 | Code | Message | Cause and How to Fix |
 | :--- | :--- | :--- |
 | `-32001` | `unauthorized` | Missing, unknown, inactive, or expired API key. Verify your `x-api-key` header or contact us in Discord. |
 | `-32005` | `API-key submission rate exceeded` | You exceeded your key's RPS or burst allowance. Open a Discord ticket to increase your rate limit. |
 | `-32006` | `required direct tip missing or below API-key minimum` | Your API key policy requires an in-transaction tip transfer that is missing or below your configured minimum. See [Tip in ETH or Tokens](tip-in-eth-or-tokens.md). |
-| `-32602` | `expected 0x-prefixed signed transaction` | The transaction string does not start with `0x`. |
-| `-32602` | `transaction exceeds configured size limit` | The hex string has an odd number of characters or decodes to more than `16,384` bytes. |
-| `-32602` | `invalid transaction hex` | The string after `0x` contains non-hexadecimal characters. |
-| `-32602` | `supported transaction types: legacy, EIP-2930, EIP-1559` | Unsupported EIP-2718 transaction type byte. Use Legacy, EIP-2930 (`0x01`), or EIP-1559 (`0x02`). |
-| `-32602` | `invalid signed transaction encoding` | Malformed RLP / EIP-2718 transaction payload. |
-| `-32602` | `wrong or missing chain ID` | The signed transaction's chain ID is missing or is not `4663` (`0x1237`). |
-| `-32602` | `invalid transaction signature` | Signature `r` or `s` is out of bounds (`s` must be low-S `<= secp256k1_n / 2`), or signer recovery failed. |
+| `-32602` | `wrong or missing chain ID` | Signed transaction chain ID is missing or not `4663` (`0x1237`). |
 | `-32602` | `a batch holds 1 to 10 transactions` | `eth_sendBatch` was called with an empty array or more than 10 transactions. |
 | `-32602` | `batch rejected: no transaction was sent` | One or more transactions in `eth_sendBatch` failed pre-send validation; see `error.data` for the failing indices. |
-| `-32000` | `max priority fee per gas exceeds max fee per gas` | EIP-1559 `maxPriorityFeePerGas` is greater than `maxFeePerGas`. |
-| `-32000` | `gas limit below minimum of 21000` | Transaction gas limit is less than `21,000`. |
-| `-32000` | `transaction nonce would overflow` | Transaction nonce is `u64::MAX`. |
-| `-32000` | `transaction fee cap below configured min_gas_price_wei` | `maxFeePerGas` (or `gasPrice`) is below `30,000,000` wei (`0.03` gwei). |
+| `-32000` | `transaction fee cap below configured min_gas_price_wei` | `maxFeePerGas` (or `gasPrice`) is below the gateway's configured fee floor. |
 | `-32000` | `not sent: an earlier transaction in the batch failed` | Returned in `eth_sendBatch` for transactions that follow a mid-batch send failure. |
-| `-32000` | `dispatch queue full` | Internal router queue is temporarily full under extreme burst load. |
-| `-32000` | `router shutting down` | The gateway node is draining for maintenance. |
+| `-32005` | `dispatch unavailable or full` | Internal gateway queue is temporarily full under burst load. |
 
 ---
 
-## Delivery Contract
+## Optimistic Return (No Retries)
 
-A returned transaction hash means your transaction passed all checks and was handed off to our sequencer forwarding lanes (or written directly to our fastest pre-ranked sequencer sockets). It does **not** mean the transaction has been included in a block on-chain.
-
-The gateway does not store a durable retry queue or automatically resubmit dropped transactions. Poll receipts on your read RPC and use your own nonce/resubmission logic.
+A returned transaction hash is an optimistic acknowledgment: your transaction passed gateway checks and was sent to the sequencer, not yet confirmed on-chain. The gateway does not hold a retry queue or automatically resend dropped transactions.
