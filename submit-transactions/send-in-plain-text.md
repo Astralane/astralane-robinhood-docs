@@ -1,15 +1,12 @@
 # Send in Plain Text
 
-Skip JSON serialization and send one signed transaction as a raw `0x`-prefixed hex body.
+`POST /v1/sendRawTransaction` takes one `0x`-prefixed signed transaction as raw text, with no JSON body.
 
-`POST /v1/sendRawTransaction` accepts your `0x`-prefixed signed transaction directly in the HTTP body: no JSON object, no quotes, and no JSON-RPC wrapper. It runs the exact same admission checks and routes through the same pre-ranked sequencer lanes as `eth_sendRawTransaction`.
+Pass your API key in `x-api-key`, `Authorization: Bearer <key>`, or `?auth=<key>`. Using `?auth=` with `Content-Type: text/plain` also avoids browser CORS preflight.
 
-> **Key points**
-> * Send a `POST` request to `https://az2.robinhood.astralane.io/v1/sendRawTransaction`
-> * Pass your API key in `x-api-key: YOUR_API_KEY` (or `Authorization: Bearer YOUR_API_KEY` / `?auth=YOUR_API_KEY`)
-> * Put the raw `0x`-prefixed signed transaction hex directly in the request body (leading and trailing ASCII whitespace is trimmed automatically)
+## Examples
 
-## Example Request
+With `x-api-key` header:
 
 ```bash
 curl -X POST https://az2.robinhood.astralane.io/v1/sendRawTransaction \
@@ -18,116 +15,17 @@ curl -X POST https://az2.robinhood.astralane.io/v1/sendRawTransaction \
   --data-raw '0x02f873821237...'
 ```
 
-{% tabs %}
-{% tab title="Rust" %}
-```rust
-use reqwest::Client;
-use serde_json::Value;
+With `?auth=` query parameter:
 
-pub async fn send_plain_text(
-    client: &Client,
-    api_key: &str,
-    signed_tx_hex: &str,
-) -> anyhow::Result<String> {
-    let resp = client
-        .post("https://az2.robinhood.astralane.io/v1/sendRawTransaction")
-        .header("Content-Type", "text/plain")
-        .header("x-api-key", api_key)
-        .body(signed_tx_hex.to_owned())
-        .send()
-        .await?;
-
-    let status = resp.status();
-    let payload: Value = resp.json().await?;
-
-    if !status.is_success() || payload.get("error").is_some() {
-        anyhow::bail!("plain-text send failed ({status}): {payload}");
-    }
-
-    payload["result"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| anyhow::anyhow!("missing result in response: {payload}"))
-}
+```bash
+curl -X POST 'https://az2.robinhood.astralane.io/v1/sendRawTransaction?auth=YOUR_API_KEY' \
+  -H "Content-Type: text/plain" \
+  --data-raw '0x02f873821237...'
 ```
-{% endtab %}
 
-{% tab title="TypeScript" %}
-```typescript
-export async function sendPlainText(
-  apiKey: string,
-  signedTxHex: string
-): Promise<string> {
-  const response = await fetch(
-    "https://az2.robinhood.astralane.io/v1/sendRawTransaction",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "text/plain",
-        "x-api-key": apiKey,
-      },
-      body: signedTxHex,
-    }
-  );
+## Response
 
-  const data = await response.json();
-  if (!response.ok || data.error) {
-    throw new Error(
-      `sendRawTransaction failed (${response.status}): ${
-        data.error ? `${data.error.code} ${data.error.message}` : response.statusText
-      }`
-    );
-  }
-  return data.result;
-}
-```
-{% endtab %}
-
-{% tab title="Go" %}
-```go
-package main
-
-import (
-	"fmt"
-	"io"
-	"net/http"
-	"strings"
-)
-
-func sendPlainText(client *http.Client, apiKey string, signedTxHex string) (string, error) {
-	req, err := http.NewRequest(
-		"POST",
-		"https://az2.robinhood.astralane.io/v1/sendRawTransaction",
-		strings.NewReader(signedTxHex),
-	)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "text/plain")
-	req.Header.Set("x-api-key", apiKey)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
-	}
-	return string(body), nil
-}
-```
-{% endtab %}
-{% endtabs %}
-
-## Expected Response
-
-### Success (`HTTP 200 OK`)
+Returns JSON with `"id": null`:
 
 ```json
 {
@@ -137,25 +35,10 @@ func sendPlainText(client *http.Client, apiKey string, signedTxHex string) (stri
 }
 ```
 
-### Error Response
-
-Errors return a JSON object with `"id": null` and the same `code` and `message` fields as JSON-RPC, paired with the matching HTTP status code:
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": null,
-  "error": {
-    "code": -32005,
-    "message": "API-key submission rate exceeded"
-  }
-}
-```
-
-| HTTP Status Code | Error Code | When It Happens |
-| :--- | :--- | :--- |
-| `200 OK` | None | Transaction accepted and forwarded. |
-| `401 Unauthorized` | `-32001` | Missing, unknown, inactive, or expired API key. |
-| `429 Too Many Requests` | `-32005` | Your API key's submission rate limit was exceeded. |
-| `413 Payload Too Large` | `-32600` | Request body exceeds the maximum allowed byte size (`request body too large`). |
-| `400 Bad Request` | `-32600` / `-32602` / `-32000` / `-32006` | Invalid hex, wrong chain ID, gas fee below floor, missing required tip, or unreadable body. |
+| HTTP Status | Code | Meaning |
+| --- | --- | --- |
+| `200 OK` | None | Accepted and forwarded. |
+| `401 Unauthorized` | `-32001` | Missing or invalid API key. |
+| `429 Too Many Requests` | `-32005` | Rate limit exceeded. |
+| `413 Payload Too Large` | `-32600` | Body over size limit. |
+| `400 Bad Request` | `-32600` / `-32602` / `-32000` / `-32006` | Invalid transaction or missing required tip. |

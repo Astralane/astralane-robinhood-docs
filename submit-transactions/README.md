@@ -1,41 +1,24 @@
 # Submit Transactions
 
-How to submit single and batch transactions over JSON-RPC.
-
-Astralane's JSON-RPC gateway at `https://az2.robinhood.astralane.io` is a drop-in replacement for standard Ethereum transaction submission. Swap your submission URL, add your `x-api-key` header, and send signed transactions the same way you already do.
-
----
+JSON-RPC submission at `https://az2.robinhood.astralane.io` (`chain_id = 4663`, `0x1237`).
 
 ## `eth_sendRawTransaction`
 
-{% hint style="info" %}
-For the lowest payload overhead on single transactions, you can also use [Send in Plain Text](send-in-plain-text.md) (`POST /v1/sendRawTransaction`).
-{% endhint %}
+Send one `0x`-prefixed signed transaction. If you want to send raw hex without JSON framing, use [Send in Plain Text](send-in-plain-text.md).
 
-Submits one `0x`-prefixed signed transaction (Legacy, EIP-2930, or EIP-1559) through Astralane's latency-ranked sequencer lanes.
-
-### Parameters
-
-| Parameter | Type | Required | Description |
-| :--- | :--- | :--- | :--- |
-| `raw_hex` (`params[0]`) | `string` | Yes | A `0x`-prefixed hex-encoded signed transaction for `chain_id = 4663` (`0x1237`). |
-
-### Example Request
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "eth_sendRawTransaction",
-  "params": [
-    "0x02f873821237..."
-  ]
-}
+```bash
+curl -X POST https://az2.robinhood.astralane.io \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: YOUR_API_KEY" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "eth_sendRawTransaction",
+    "params": ["0x02f873821237..."]
+  }'
 ```
 
-### Example Success Response
-
-Returns the 32-byte `0x`-prefixed transaction hash:
+Response:
 
 ```json
 {
@@ -45,24 +28,18 @@ Returns the 32-byte `0x`-prefixed transaction hash:
 }
 ```
 
-### Example Error Response
+### Nonce + signing examples
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "error": {
-    "code": -32005,
-    "message": "API-key submission rate exceeded"
-  }
-}
-```
-
-### Code Examples
+Read the wallet's `pending` nonce from `https://rpc.mainnet.chain.robinhood.com`, sign an EIP-1559 transaction for chain `4663`, and post it to Astralane.
 
 {% tabs %}
 {% tab title="Rust" %}
 ```rust
+use alloy_consensus::{SignableTransaction, TxEip1559, TxEnvelope};
+use alloy_eips::eip2718::Encodable2718;
+use alloy_primitives::{Address, TxKind, U256};
+use alloy_signer::SignerSync;
+use alloy_signer_local::PrivateKeySigner;
 use reqwest::{
     Client,
     header::{CONTENT_TYPE, HeaderMap, HeaderValue},
@@ -70,7 +47,11 @@ use reqwest::{
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub fn build_client(api_key: &str) -> anyhow::Result<Client> {
+const READ_RPC: &str = "https://rpc.mainnet.chain.robinhood.com";
+const SEND_URL: &str = "https://az2.robinhood.astralane.io";
+const CHAIN_ID: u64 = 4663;
+
+pub fn astralane_client(api_key: &str) -> anyhow::Result<Client> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers.insert("x-api-key", HeaderValue::from_str(api_key)?);
@@ -83,51 +64,138 @@ pub fn build_client(api_key: &str) -> anyhow::Result<Client> {
         .build()?)
 }
 
-pub async fn send_raw_transaction(
-    client: &Client,
-    signed_tx_hex: &str,
-) -> anyhow::Result<String> {
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "eth_sendRawTransaction",
-        "params": [signed_tx_hex]
-    });
+pub async fn pending_nonce(read_client: &Client, wallet: Address) -> anyhow::Result<u64> {
+    let resp: Value = read_client
+        .post(READ_RPC)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_getTransactionCount",
+            "params": [format!("{wallet:#x}"), "pending"]
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
 
-    let resp: Value = client
-        .post("https://az2.robinhood.astralane.io")
-        .json(&body)
+    let hex_nonce = resp["result"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("bad nonce response: {resp}"))?;
+    Ok(u64::from_str_radix(hex_nonce.trim_start_matches("0x"), 16)?)
+}
+
+pub fn sign_tx(
+    signer: &PrivateKeySigner,
+    nonce: u64,
+    to: Address,
+    value: U256,
+    input: Vec<u8>,
+    gas_limit: u64,
+    max_fee_per_gas: u128,
+    max_priority_fee_per_gas: u128,
+) -> anyhow::Result<String> {
+    let tx = TxEip1559 {
+        chain_id: CHAIN_ID,
+        nonce,
+        gas_limit,
+        max_fee_per_gas,
+        max_priority_fee_per_gas,
+        to: TxKind::Call(to),
+        value,
+        input: input.into(),
+        access_list: Default::default(),
+    };
+
+    let sig = signer.sign_hash_sync(&tx.signature_hash())?;
+    let envelope = TxEnvelope::from(tx.into_signed(sig));
+    Ok(format!("0x{}", hex::encode(envelope.encoded_2718())))
+}
+
+pub async fn sign_and_send(
+    read_client: &Client,
+    send_client: &Client,
+    signer: &PrivateKeySigner,
+    to: Address,
+    value: U256,
+) -> anyhow::Result<String> {
+    let nonce = pending_nonce(read_client, signer.address()).await?;
+    let raw_tx = sign_tx(
+        signer,
+        nonce,
+        to,
+        value,
+        Vec::new(),
+        21_000,
+        50_000_000, // 0.05 gwei
+        10_000_000, // 0.01 gwei priority fee (0 for no priority fee)
+    )?;
+
+    let resp: Value = send_client
+        .post(SEND_URL)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "eth_sendRawTransaction",
+            "params": [raw_tx]
+        }))
         .send()
         .await?
         .json()
         .await?;
 
     if let Some(err) = resp.get("error") {
-        anyhow::bail!("RPC error: {err}");
+        anyhow::bail!("rpc error: {err}");
     }
-
     resp["result"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| anyhow::anyhow!("missing result field in response: {resp}"))
+        .ok_or_else(|| anyhow::anyhow!("missing result: {resp}"))
 }
 ```
 {% endtab %}
 
 {% tab title="TypeScript" %}
 ```typescript
-interface JsonRpcResponse<T> {
-  jsonrpc: "2.0";
-  id: number;
-  result?: T;
-  error?: { code: number; message: string; data?: unknown };
-}
+import { createPublicClient, defineChain, http, parseEther, parseGwei } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 
-export async function sendRawTransaction(
+const robinhood = defineChain({
+  id: 4663,
+  name: "Robinhood Chain",
+  nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+  rpcUrls: { default: { http: ["https://rpc.mainnet.chain.robinhood.com"] } },
+});
+
+const readClient = createPublicClient({
+  chain: robinhood,
+  transport: http("https://rpc.mainnet.chain.robinhood.com"),
+});
+
+export async function signAndSend(
   apiKey: string,
-  signedTxHex: string
+  privateKey: `0x${string}`,
+  to: `0x${string}`,
+  ethAmount: string
 ): Promise<string> {
-  const response = await fetch("https://az2.robinhood.astralane.io", {
+  const account = privateKeyToAccount(privateKey);
+
+  const nonce = await readClient.getTransactionCount({
+    address: account.address,
+    blockTag: "pending",
+  });
+
+  const rawTx = await account.signTransaction({
+    chainId: 4663,
+    type: "eip1559",
+    nonce,
+    to,
+    value: parseEther(ethAmount),
+    gas: 21000n,
+    maxFeePerGas: parseGwei("0.05"),
+    maxPriorityFeePerGas: parseGwei("0.01"),
+  });
+
+  const res = await fetch("https://az2.robinhood.astralane.io", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -137,15 +205,15 @@ export async function sendRawTransaction(
       jsonrpc: "2.0",
       id: 1,
       method: "eth_sendRawTransaction",
-      params: [signedTxHex],
+      params: [rawTx],
     }),
   });
 
-  const data: JsonRpcResponse<string> = await response.json();
-  if (data.error) {
-    throw new Error(`eth_sendRawTransaction failed (${data.error.code}): ${data.error.message}`);
+  const body = await res.json();
+  if (body.error) {
+    throw new Error(`${body.error.code}: ${body.error.message}`);
   }
-  return data.result!;
+  return body.result;
 }
 ```
 {% endtab %}
@@ -156,43 +224,68 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"crypto/ecdsa"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http"
 	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
 )
 
-type rpcRequest struct {
-	JSONRPC string   `json:"jsonrpc"`
-	ID      int      `json:"id"`
-	Method  string   `json:"method"`
-	Params  []string `json:"params"`
-}
+const (
+	readRPC = "https://rpc.mainnet.chain.robinhood.com"
+	sendURL = "https://az2.robinhood.astralane.io"
+	chainID = 4663
+)
 
-type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
-type rpcResponse struct {
-	JSONRPC string    `json:"jsonrpc"`
-	ID      int       `json:"id"`
-	Result  string    `json:"result"`
-	Error   *rpcError `json:"error,omitempty"`
-}
-
-func sendRawTransaction(client *http.Client, apiKey string, signedTxHex string) (string, error) {
-	payload, err := json.Marshal(rpcRequest{
-		JSONRPC: "2.0",
-		ID:      1,
-		Method:  "eth_sendRawTransaction",
-		Params:  []string{signedTxHex},
-	})
+func signAndSend(
+	ctx context.Context,
+	rpc *ethclient.Client,
+	client *http.Client,
+	apiKey string,
+	key *ecdsa.PrivateKey,
+	to common.Address,
+	valueWei *big.Int,
+) (string, error) {
+	nonce, err := rpc.PendingNonceAt(ctx, crypto.PubkeyToAddress(key.PublicKey))
 	if err != nil {
 		return "", err
 	}
 
-	req, err := http.NewRequest("POST", "https://az2.robinhood.astralane.io", bytes.NewReader(payload))
+	cid := big.NewInt(chainID)
+	tx := types.NewTx(&types.DynamicFeeTx{
+		ChainID:   cid,
+		Nonce:     nonce,
+		GasTipCap: big.NewInt(10_000_000), // 0.01 gwei
+		GasFeeCap: big.NewInt(50_000_000), // 0.05 gwei
+		Gas:       21_000,
+		To:        &to,
+		Value:     valueWei,
+	})
+
+	signed, err := types.SignTx(tx, types.NewLondonSigner(cid), key)
+	if err != nil {
+		return "", err
+	}
+	raw, err := signed.MarshalBinary()
+	if err != nil {
+		return "", err
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "eth_sendRawTransaction",
+		"params":  []string{hexutil.Encode(raw)},
+	})
+	req, err := http.NewRequestWithContext(ctx, "POST", sendURL, bytes.NewReader(payload))
 	if err != nil {
 		return "", err
 	}
@@ -205,67 +298,70 @@ func sendRawTransaction(client *http.Client, apiKey string, signedTxHex string) 
 	}
 	defer resp.Body.Close()
 
-	var out rpcResponse
+	var out struct {
+		Result string `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return "", err
 	}
 	if out.Error != nil {
-		return "", fmt.Errorf("rpc error %d: %s", out.Error.Code, out.Error.Message)
+		return "", fmt.Errorf("rpc %d: %s", out.Error.Code, out.Error.Message)
 	}
 	return out.Result, nil
 }
 
 func main() {
+	ctx := context.Background()
+	rpc, _ := ethclient.DialContext(ctx, readRPC)
+	key, _ := crypto.HexToECDSA("YOUR_PRIVATE_KEY_WITHOUT_0X")
 	client := &http.Client{Timeout: 5 * time.Second}
-	hash, err := sendRawTransaction(client, "YOUR_API_KEY", "0x02f873821237...")
+
+	hash, err := signAndSend(
+		ctx,
+		rpc,
+		client,
+		"YOUR_API_KEY",
+		key,
+		common.HexToAddress("0x3F769d6C354F8f8252a07EbEB3f72E78001fe983"),
+		big.NewInt(1_000_000_000_000_000),
+	)
 	if err != nil {
 		panic(err)
 	}
-	fmt.Println("Submitted transaction hash:", hash)
+	fmt.Println(hash)
 }
 ```
 {% endtab %}
 {% endtabs %}
 
----
-
 ## `eth_sendBatch`
 
-Submits an ordered list of **1 to 10** signed transactions in a single call.
+Send 1–10 signed transactions in order (such as `nonce` followed by `nonce + 1`).
 
-Use `eth_sendBatch` when you are firing a sequence of ascending-nonce transactions from the same wallet (for example, an approval followed by a swap, or a multi-step rebalance) and need them delivered to the sequencer in order.
+* Transactions leave in array order with a **5 ms** interval between them.
+* Each transaction uses 1 unit of your rate limit. If a send fails mid-batch, later items in the array are not sent.
+* Batches are not atomic and do not have revert protection.
 
-### How `eth_sendBatch` Works
-
-1. **Ordered 5 ms pacing:** The gateway sends the transactions in order with a **5 ms gap** between consecutive sends so they reach the sequencer in the exact order you listed them. A full 10-transaction batch returns in about 45 ms.
-2. **Rate limit and halt-on-failure:** Each transaction consumes 1 unit of your API key's rate limit at send time. If a transaction fails during sending (for example, if your rate limit runs out mid-batch or signature recovery fails), the gateway stops immediately and does not send the remaining transactions in the batch. Earlier transactions that were already sent stay sent: **batches are ordered, not atomic, and carry no revert guarantees**.
-
-### Parameters
-
-| Parameter | Type | Required | Description |
-| :--- | :--- | :--- | :--- |
-| `transactions` (`params[0]`) | `string[]` | Yes | Array of **1 to 10** `0x`-prefixed signed transactions. |
-
-### Example Request
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "eth_sendBatch",
-  "params": [
-    [
+```bash
+curl -X POST https://az2.robinhood.astralane.io \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: YOUR_API_KEY" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "eth_sendBatch",
+    "params": [[
       "0x02f873821237...tx0",
-      "0x02f873821237...tx1",
-      "0x02f873821237...tx2"
-    ]
-  ]
-}
+      "0x02f873821237...tx1"
+    ]]
+  }'
 ```
 
-### Example Response (All Sent)
-
-Returns an array with one entry per transaction, in the same order:
+All sent:
 
 ```json
 {
@@ -273,15 +369,12 @@ Returns an array with one entry per transaction, in the same order:
   "id": 1,
   "result": [
     { "hash": "0x8aea3fa6c208fa96a2adef27501a92ec8277b344cf1a04846b73f249cbbdcc7a" },
-    { "hash": "0xb43e81755470b84e5bdd7d92e66042410994576e8050b0ae75f725d91d3e8f05" },
-    { "hash": "0x6f007650bf90d30a4468f2fe20d1bd48c8e261d4160f79af6588e21f2f1bfe00" }
+    { "hash": "0xb43e81755470b84e5bdd7d92e66042410994576e8050b0ae75f725d91d3e8f05" }
   ]
 }
 ```
 
-### Example Response (Mid-Batch Send Failure)
-
-If transaction `0` and `1` succeed, and transaction `2` hits your API key rate limit, any transaction after `2` is not sent and returns `-32000` (`"not sent: an earlier transaction in the batch failed"`):
+Mid-batch failure:
 
 ```json
 {
@@ -289,16 +382,13 @@ If transaction `0` and `1` succeed, and transaction `2` hits your API key rate l
   "id": 1,
   "result": [
     { "hash": "0x8aea3fa6c208fa96a2adef27501a92ec8277b344cf1a04846b73f249cbbdcc7a" },
-    { "hash": "0xb43e81755470b84e5bdd7d92e66042410994576e8050b0ae75f725d91d3e8f05" },
     { "error": { "code": -32005, "message": "API-key submission rate exceeded" } },
     { "error": { "code": -32000, "message": "not sent: an earlier transaction in the batch failed" } }
   ]
 }
 ```
 
-### Example Response (Up-Front Batch Rejection)
-
-If any transaction fails the pre-send validation check, no transaction is sent and the top-level JSON-RPC error lists every failing transaction index:
+Rejected before send (`error.data` lists failing indices):
 
 ```json
 {
@@ -308,122 +398,26 @@ If any transaction fails the pre-send validation check, no transaction is sent a
     "code": -32602,
     "message": "batch rejected: no transaction was sent",
     "data": [
-      {
-        "index": 1,
-        "code": -32602,
-        "message": "wrong or missing chain ID"
-      }
+      { "index": 1, "code": -32602, "message": "wrong or missing chain ID" }
     ]
   }
 }
 ```
 
-### Code Examples
+## Errors
 
-{% tabs %}
-{% tab title="TypeScript" %}
-```typescript
-type BatchItemResult =
-  | { hash: string; error?: never }
-  | { hash?: never; error: { code: number; message: string } };
+| Code | Message | Meaning |
+| --- | --- | --- |
+| `-32001` | `unauthorized` | Missing, unknown, inactive, or expired API key. |
+| `-32005` | `API-key submission rate exceeded` | Over your key's RPS or burst limit. |
+| `-32005` | `dispatch unavailable or full` | Internal queue full during a burst. |
+| `-32006` | `required direct tip missing or below API-key minimum` | Tip transfer missing or below your key's minimum. See [Tip in ETH or Tokens](tip-in-eth-or-tokens.md). |
+| `-32602` | `wrong or missing chain ID` | Transaction chain ID is not `4663`. |
+| `-32602` | `a batch holds 1 to 10 transactions` | Empty batch or more than 10 transactions. |
+| `-32602` | `batch rejected: no transaction was sent` | Batch failed validation; check `error.data`. |
+| `-32000` | `transaction fee cap below configured min_gas_price_wei` | `maxFeePerGas` or `gasPrice` is below the fee floor. |
+| `-32000` | `not sent: an earlier transaction in the batch failed` | Item skipped because an earlier item in the batch failed. |
 
-interface JsonRpcBatchResponse {
-  jsonrpc: "2.0";
-  id: number;
-  result?: BatchItemResult[];
-  error?: {
-    code: number;
-    message: string;
-    data?: Array<{ index: number; code: number; message: string }>;
-  };
-}
+## Optimistic return
 
-export async function sendBatch(
-  apiKey: string,
-  signedTransactions: string[]
-): Promise<BatchItemResult[]> {
-  const response = await fetch("https://az2.robinhood.astralane.io", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "eth_sendBatch",
-      params: [signedTransactions],
-    }),
-  });
-
-  const data: JsonRpcBatchResponse = await response.json();
-  if (data.error) {
-    throw new Error(
-      `eth_sendBatch rejected (${data.error.code}): ${data.error.message} ${
-        data.error.data ? JSON.stringify(data.error.data) : ""
-      }`
-    );
-  }
-  return data.result!;
-}
-```
-{% endtab %}
-
-{% tab title="Rust" %}
-```rust
-use reqwest::Client;
-use serde_json::{Value, json};
-
-pub async fn send_batch(
-    client: &Client,
-    signed_txs: &[&str],
-) -> anyhow::Result<Vec<Value>> {
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "eth_sendBatch",
-        "params": [signed_txs]
-    });
-
-    let resp: Value = client
-        .post("https://az2.robinhood.astralane.io")
-        .json(&body)
-        .send()
-        .await?
-        .json()
-        .await?;
-
-    if let Some(err) = resp.get("error") {
-        anyhow::bail!("batch rejected: {err}");
-    }
-
-    resp["result"]
-        .as_array()
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("missing result array in response: {resp}"))
-}
-```
-{% endtab %}
-{% endtabs %}
-
----
-
-## Error Reference
-
-| Code | Message | Cause and How to Fix |
-| :--- | :--- | :--- |
-| `-32001` | `unauthorized` | Missing, unknown, inactive, or expired API key. Verify your `x-api-key` header or contact us in Discord. |
-| `-32005` | `API-key submission rate exceeded` | You exceeded your key's RPS or burst allowance. Open a Discord ticket to increase your rate limit. |
-| `-32006` | `required direct tip missing or below API-key minimum` | Your API key policy requires an in-transaction tip transfer that is missing or below your configured minimum. See [Tip in ETH or Tokens](tip-in-eth-or-tokens.md). |
-| `-32602` | `wrong or missing chain ID` | Signed transaction chain ID is missing or not `4663` (`0x1237`). |
-| `-32602` | `a batch holds 1 to 10 transactions` | `eth_sendBatch` was called with an empty array or more than 10 transactions. |
-| `-32602` | `batch rejected: no transaction was sent` | One or more transactions in `eth_sendBatch` failed pre-send validation; see `error.data` for the failing indices. |
-| `-32000` | `transaction fee cap below configured min_gas_price_wei` | `maxFeePerGas` (or `gasPrice`) is below the gateway's configured fee floor. |
-| `-32000` | `not sent: an earlier transaction in the batch failed` | Returned in `eth_sendBatch` for transactions that follow a mid-batch send failure. |
-| `-32005` | `dispatch unavailable or full` | Internal gateway queue is temporarily full under burst load. |
-
----
-
-## Optimistic Return (No Retries)
-
-A returned transaction hash is an optimistic acknowledgment: your transaction passed gateway checks and was sent to the sequencer, not yet confirmed on-chain. The gateway does not hold a retry queue or automatically resend dropped transactions.
+Getting a hash back means the transaction passed local checks and was sent to the sequencer. It does not confirm block inclusion, and there are no automatic retries. Check receipts on your read RPC before resending.
